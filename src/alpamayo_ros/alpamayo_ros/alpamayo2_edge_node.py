@@ -59,7 +59,7 @@ from rclpy.qos import (  # noqa: E402
     ReliabilityPolicy,
 )
 from rclpy.time import Time  # noqa: E402
-from sensor_msgs.msg import CompressedImage  # noqa: E402
+from sensor_msgs.msg import CompressedImage, Image  # noqa: E402
 from std_msgs.msg import String  # noqa: E402
 from visualization_msgs.msg import MarkerArray  # noqa: E402
 
@@ -85,8 +85,9 @@ STEP_SEC = 0.1
 #: frame period, which leaves 1.5 s for that.
 BUFFER_SEC = 3.5
 #: How far a history pose's odometry stamp may be from its scheduled time. Kinematic state
-#: normally runs at 50 Hz, so the nearest message is within 10 ms; more means a gap.
-ODOM_MATCH_TOLERANCE_SEC = 0.05
+#: is nominally 50 Hz, but a measured 13.8 Hz publisher has gaps up to 0.1 s, so the nearest
+#: message can be up to 0.05 s away; 0.1 s leaves margin for that.
+ODOM_MATCH_TOLERANCE_SEC = 0.1
 #: The checkpoint's pinned revision (the upstream README's).
 DEFAULT_REVISION = "f8951d095de3589b3face1dec3f4394c8ecedb38"
 
@@ -111,10 +112,19 @@ if sys.version_info < (3, 11):
     chat_template.relative_time_labels = _relative_time_labels
 
 
-def _nearest(stamps_ns: List[int], target_ns: int, lower: int = 0) -> int:
-    """Index of the stamp nearest ``target_ns`` among ``stamps_ns[lower:]`` (ascending)."""
-    i = bisect.bisect_left(stamps_ns, target_ns, lo=lower)
-    if i == len(stamps_ns):
+def _nearest(
+    stamps_ns: List[int], target_ns: int, lower: int = 0, upper: Optional[int] = None
+) -> int:
+    """Index of the stamp nearest ``target_ns`` among ``stamps_ns[lower:upper]`` (ascending).
+
+    Returns -1 if that range is empty.
+    """
+    if upper is None:
+        upper = len(stamps_ns)
+    if lower >= upper:
+        return -1
+    i = bisect.bisect_left(stamps_ns, target_ns, lo=lower, hi=upper)
+    if i == upper:
         return i - 1
     if i > lower and target_ns - stamps_ns[i - 1] <= stamps_ns[i] - target_ns:
         return i - 1
@@ -143,6 +153,8 @@ class Alpamayo2EdgeRosNode(Node):
         self.declare_parameter("camera_topics", [""])
         # One Alpamayo camera ID per entry of camera_topics. Must be exactly (0, 1, 2, 3, 5, 6).
         self.declare_parameter("camera_indices", EDGE_CAMERA_IDS)
+        # "raw" = sensor_msgs/Image; "compressed" = sensor_msgs/CompressedImage.
+        self.declare_parameter("camera_image_type", "compressed")
         # A scheduled frame takes the camera's nearest frame within this many seconds.
         self.declare_parameter("frame_match_tolerance_sec", 0.06)
 
@@ -226,23 +238,39 @@ class Alpamayo2EdgeRosNode(Node):
         self._validate_camera_config(camera_topics, camera_indices)
         self._camera_topics = camera_topics
         self._camera_ids = camera_indices
+        image_type = str(self.get_parameter("camera_image_type").value).strip().lower()
+        if image_type not in ("raw", "compressed"):
+            raise ValueError(
+                f"camera_image_type must be 'raw' or 'compressed', got {image_type!r}."
+            )
+        self._camera_image_type = image_type
         names = chat_template.CAMERA_DISPLAY_NAMES
         for topic, camera in zip(camera_topics, camera_indices):
             self.get_logger().info(f"Camera {camera} ({names.get(camera, '?')}) <- {topic}")
+        self.get_logger().info(f"Camera image type: {self._camera_image_type}")
 
-        # Per topic: (stamp ns, JPEG bytes), oldest first. Decoding waits until a frame is
-        # picked for an input, which is 22 of the ~150 frames the cameras send in 2.5 s.
+        # Per topic: (stamp ns, frame payload), oldest first. For compressed, the payload is
+        # JPEG bytes decoded later; for raw, it is already a (3, H, W) uint8 RGB tensor.
         self._camera_buffers: Dict[str, List[tuple]] = {topic: [] for topic in camera_topics}
         camera_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=10
         )
-        for topic in camera_topics:
-            self.create_subscription(
-                CompressedImage,
-                topic,
-                lambda msg, t=topic: self._image_callback(t, msg),
-                camera_qos,
-            )
+        if self._camera_image_type == "raw":
+            for topic in camera_topics:
+                self.create_subscription(
+                    Image,
+                    topic,
+                    lambda msg, t=topic: self._image_callback_raw(t, msg),
+                    camera_qos,
+                )
+        else:
+            for topic in camera_topics:
+                self.create_subscription(
+                    CompressedImage,
+                    topic,
+                    lambda msg, t=topic: self._image_callback(t, msg),
+                    camera_qos,
+                )
 
         self._odometry_buffer: List[tuple] = []  # (stamp ns, Odometry), oldest first
         odom_topic = self.get_parameter("odometry_topic").value
@@ -403,6 +431,61 @@ class Alpamayo2EdgeRosNode(Node):
         jpeg = torch.frombuffer(bytearray(msg.data), dtype=torch.uint8)
         self._append(self._camera_buffers[topic], stamp, jpeg)
 
+    def _image_callback_raw(self, topic: str, msg: Image) -> None:
+        """Buffer raw sensor_msgs/Image metadata and bytes; decode on the GPU during inference."""
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        height, width, step = int(msg.height), int(msg.width), int(msg.step)
+        encoding = msg.encoding.lower()
+        if encoding in ("rgb8", "bgr8"):
+            channels = 3
+        elif encoding in ("rgba8", "bgra8"):
+            channels = 4
+        else:
+            self.get_logger().warning(
+                f"Unsupported image encoding {msg.encoding!r} on {topic}; "
+                "expected rgb8/bgr8/rgba8/bgra8.",
+                throttle_duration_sec=5.0,
+            )
+            return
+        if step < width * channels:
+            self.get_logger().warning(
+                f"Invalid step {step} for {width}x{height} {encoding} on {topic}.",
+                throttle_duration_sec=5.0,
+            )
+            return
+        expected = step * height
+        if len(msg.data) < expected:
+            self.get_logger().warning(
+                f"Short image data on {topic}: got {len(msg.data)} bytes, need {expected}.",
+                throttle_duration_sec=5.0,
+            )
+            return
+        # Defer BGRA->RGB + CHW conversion to _decode_raw_frame on the worker thread/GPU so
+        # the single-threaded ROS 2 executor is not stalled by per-frame CPU tensor copies.
+        self._append(
+            self._camera_buffers[topic],
+            stamp,
+            (msg.data, height, width, step, encoding, channels),
+        )
+
+    def _decode_raw_frame(self, item: tuple) -> torch.Tensor:
+        """Convert a buffered raw image tuple to a (3, H, W) uint8 RGB tensor on ``self._device``."""
+        data, height, width, step, encoding, channels = item
+        expected = step * height
+        flat = torch.frombuffer(data, dtype=torch.uint8, count=expected).to(
+            self._device, non_blocking=True
+        )
+        hw_c = flat.view(height, step)[:, : width * channels].reshape(height, width, channels)
+        if encoding == "rgb8":
+            rgb = hw_c
+        elif encoding == "bgr8":
+            rgb = hw_c[:, :, [2, 1, 0]]
+        elif encoding == "rgba8":
+            rgb = hw_c[:, :, :3]
+        else:  # bgra8 (CARLA)
+            rgb = hw_c[:, :, [2, 1, 0]]
+        return rgb.permute(2, 0, 1).contiguous()
+
     def _odometry_callback(self, msg: Odometry) -> None:
         self._append(self._odometry_buffer, Time.from_msg(msg.header.stamp).nanoseconds, msg)
 
@@ -461,9 +544,9 @@ class Alpamayo2EdgeRosNode(Node):
         # Recorded only now: a t0 skipped above, e.g. because its odometry had not arrived
         # yet, is tried again on the next tick.
         self._last_t0_ns = t0_ns
-        jpegs, cameras, stamps_ns = frames
+        frame_payloads, cameras, stamps_ns = frames
         return {
-            "jpegs": jpegs,
+            "frames": frame_payloads,
             "cameras": cameras,
             "stamps_ns": stamps_ns,
             "ego_history_xyz": ego_history_xyz,
@@ -480,15 +563,19 @@ class Alpamayo2EdgeRosNode(Node):
         frame with its time relative to the newest one, to 0.1 s, and unsynchronized cameras
         would otherwise give labels such as -0.1 s for a camera's newest frame.
         """
-        jpegs, cameras, stamps_ns = [], [], []
+        frame_payloads, cameras, stamps_ns = [], [], []
         for topic, camera in zip(self._camera_topics, self._camera_ids):
             buffered = self._camera_buffers[topic]
             buffer_stamps = [stamp for stamp, _ in buffered]
             lower = 0
-            for offset in FRAME_OFFSETS_SEC[camera]:
+            offsets = FRAME_OFFSETS_SEC[camera]
+            for j, offset in enumerate(offsets):
                 target = t0_ns + int(round(offset * 1e9))
                 # Searching only past the previous pick keeps one frame from filling two slots.
-                i = _nearest(buffer_stamps, target, lower) if lower < len(buffered) else -1
+                # Stopping short of the frames the later offsets still need keeps an early,
+                # low-frame-rate pick from taking the newest frame away from the last offset.
+                upper = len(buffered) - (len(offsets) - j - 1)
+                i = _nearest(buffer_stamps, target, lower, upper)
                 if i < 0 or abs(buffer_stamps[i] - target) > self._frame_tolerance_ns:
                     self.get_logger().warn(
                         f"Skipping inference: camera {camera} ({topic}) has no frame within "
@@ -496,11 +583,11 @@ class Alpamayo2EdgeRosNode(Node):
                         throttle_duration_sec=5.0,
                     )
                     return None
-                jpegs.append(buffered[i][1])
+                frame_payloads.append(buffered[i][1])
                 cameras.append(camera)
                 stamps_ns.append(target)
                 lower = i + 1
-        return jpegs, cameras, stamps_ns
+        return frame_payloads, cameras, stamps_ns
 
     def _select_history(self, t0_ns: int) -> Optional[List[Odometry]]:
         """The odometry messages nearest each of the 20 history times, oldest first."""
@@ -614,7 +701,10 @@ class Alpamayo2EdgeRosNode(Node):
 
     def _run_inference(self, payload: dict) -> dict:
         start = time.time()
-        decoded = torchvision.io.decode_jpeg(payload["jpegs"], device=self._device)
+        if self._camera_image_type == "raw":
+            decoded = [self._decode_raw_frame(item) for item in payload["frames"]]
+        else:
+            decoded = torchvision.io.decode_jpeg(payload["frames"], device=self._device)
         sizes = {tuple(image.shape[-2:]) for image in decoded}
         if len(sizes) != 1:
             raise ValueError(f"All cameras must have the same resolution, got {sorted(sizes)}")
