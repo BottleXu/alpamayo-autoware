@@ -3,6 +3,8 @@
 
 """Launch the Alpamayo 2 Edge node against a six-camera Autoware sensor set."""
 
+import os
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
@@ -13,12 +15,12 @@ def generate_launch_description() -> LaunchDescription:
     # The same camera assignment as alpamayo2.launch.py (Alpamayo 2 Super), whose comments
     # give the field of view and yaw each topic was matched by.
     default_camera_topics = [
-        "/sensing/camera/camera5/image_raw/compressed",  # cross_left   -> 0
-        "/sensing/camera/camera1/image_raw/compressed",  # front_wide   -> 1
-        "/sensing/camera/camera6/image_raw/compressed",  # cross_right  -> 2
-        "/sensing/camera/camera9/image_raw/compressed",  # rear_left    -> 3
-        "/sensing/camera/camera10/image_raw/compressed",  # rear_right  -> 5
-        "/sensing/camera/camera2/image_raw/compressed",  # front_tele   -> 6
+        "/carla/ego_vehicle/rgb_cross_left/image",   # cross_left   -> 0
+        "/carla/ego_vehicle/rgb_front_wide/image",   # front_wide   -> 1
+        "/carla/ego_vehicle/rgb_cross_right/image",  # cross_right  -> 2
+        "/carla/ego_vehicle/rgb_rear_left/image",    # rear_left    -> 3
+        "/carla/ego_vehicle/rgb_rear_right/image",   # rear_right   -> 5
+        "/carla/ego_vehicle/rgb_front_tele/image",   # front_tele   -> 6
     ]
     default_camera_indices = [0, 1, 2, 3, 5, 6]
 
@@ -27,30 +29,38 @@ def generate_launch_description() -> LaunchDescription:
         DeclareLaunchArgument(
             "model_revision", default_value="f8951d095de3589b3face1dec3f4394c8ecedb38"
         ),
-        DeclareLaunchArgument("use_sim_time", default_value="false"),
+        DeclareLaunchArgument("use_sim_time", default_value="true"),
         # tuned / compile need flash-attn; off runs eager PyTorch.
         DeclareLaunchArgument("accel", default_value="tuned"),
         # Camera (height, width) to build the accelerated graphs for at startup.
-        DeclareLaunchArgument("warm_up_image_size", default_value="[0, 0]"),
+        DeclareLaunchArgument("warm_up_image_size", default_value="[1280, 720]"),
         DeclareLaunchArgument("inference_period_sec", default_value="0.05"),
         DeclareLaunchArgument("max_generation_length", default_value="256"),
         DeclareLaunchArgument("num_diffusion_steps", default_value="10"),
         DeclareLaunchArgument("top_p", default_value="0.98"),
         DeclareLaunchArgument("temperature", default_value="0.6"),
         DeclareLaunchArgument("seed", default_value="0"),
-        DeclareLaunchArgument("frame_match_tolerance_sec", default_value="0.06"),
+        DeclareLaunchArgument("frame_match_tolerance_sec", default_value="0.1"),
+        # "raw" = sensor_msgs/Image; "compressed" = sensor_msgs/CompressedImage.
+        DeclareLaunchArgument("camera_image_type", default_value="raw"),
         DeclareLaunchArgument("odometry_topic", default_value="/localization/kinematic_state"),
         DeclareLaunchArgument("trajectory_topic", default_value="/alpamayo/predicted_trajectory"),
         DeclareLaunchArgument("marker_line_width", default_value="1.2"),
         DeclareLaunchArgument("marker_z_offset", default_value="0.4"),
-        DeclareLaunchArgument("max_frame_age_sec", default_value="3.0"),
+        DeclareLaunchArgument("max_frame_age_sec", default_value="10.0"),
         DeclareLaunchArgument("skip_on_bad_history", default_value="true"),
         DeclareLaunchArgument("drop_bad_trajectory", default_value="true"),
         # (length, width, rear_overhang) in metres; "[0.0, 0.0, 0.0]" draws nothing.
         DeclareLaunchArgument("ego_footprint", default_value="[4.77, 1.73, 1.03]"),
         # With a lanelet2 map the instruction follows the mission route; without one, or
         # until a route arrives, it is default_nav_text.
-        DeclareLaunchArgument("lanelet2_map_path", default_value=""),
+        DeclareLaunchArgument(
+            "lanelet2_map_path",
+            default_value=os.path.join(
+                os.environ["HOME"],
+                "autoware_resource/map/kiapi_260107/lanelet2_map.osm",
+            ),
+        ),
         DeclareLaunchArgument("route_topic", default_value="/planning/mission_planning/route"),
         DeclareLaunchArgument("default_nav_text", default_value="Continue straight"),
     ]
@@ -70,6 +80,7 @@ def generate_launch_description() -> LaunchDescription:
                 "use_sim_time": LaunchConfiguration("use_sim_time"),
                 "camera_topics": default_camera_topics,
                 "camera_indices": default_camera_indices,
+                "camera_image_type": LaunchConfiguration("camera_image_type"),
                 "accel": LaunchConfiguration("accel"),
                 "warm_up_image_size": LaunchConfiguration("warm_up_image_size"),
                 "inference_period_sec": LaunchConfiguration("inference_period_sec"),
